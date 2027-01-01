@@ -95,17 +95,12 @@ jobs:
             '{0,-34} {1,10:N0} bytes' -f $_.Name, $_.Length
           }
 
-      - name: Package portable build
-        shell: pwsh
-        run: |
-          $out = 'dist/TwilightEcho-GPUI-1.0.1-x64-portable-custom.zip'
-          Compress-Archive -Path 'dist/portable/TwilightEcho-GPUI' -DestinationPath $out -Force
-          '{0} {1:N0} bytes' -f $out, (Get-Item $out).Length
-
+      # Actions 的 artifact 本身就是 zip 容器，这里直接上传目录，
+      # 解压一次即得到可运行的 TwilightEcho-GPUI 文件夹，不再 zip 套 zip。
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: twilight-echo-win-portable-${{ github.sha }}
-          path: dist/TwilightEcho-GPUI-1.0.1-x64-portable-custom.zip
+          path: dist/portable/TwilightEcho-GPUI
           if-no-files-found: error
           retention-days: 14
