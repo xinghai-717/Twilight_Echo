@@ -1492,6 +1492,26 @@ async fn dispatch_host_service(
                 "bytes": written,
             }))
         }
+        // Loopback relay for provider downloads: the host download service only accepts a
+        // 127.0.0.1 URL, and this lets it read a plain-HTTP CDN through the host client.
+        ("fs", "relayUrl") => {
+            let url = args
+                .first()
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "relay URL is required".to_string())?
+                .to_string();
+            let served = crate::runtime::local_relay::relay_url(
+                shared.http.clone(),
+                &url,
+                shared.insecure_http_hosts.clone(),
+                shared.allow_loopback_http,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            Ok(json!({ "url": served }))
+        }
         _ => Err(format!("unsupported host service `{domain}.{method}`")),
     }
 }
@@ -1825,6 +1845,7 @@ const JS_HOST_API_BOOTSTRAP: &str = r#"
             async exists(path) { return unwrapHost(await global.__twilight_host_service_call("fs", "stat", JSON.stringify([String(path ?? "")]))); },
             async remove(path) { return unwrapHost(await global.__twilight_host_service_call("fs", "remove", JSON.stringify([String(path ?? "")]))); },
             async rename(from, to) { return unwrapHost(await global.__twilight_host_service_call("fs", "rename", JSON.stringify([String(from ?? ""), String(to ?? "")]))); },
+            async relayUrl(url) { return unwrapHost(await global.__twilight_host_service_call("fs", "relayUrl", JSON.stringify([String(url ?? "")]))); },
             async downloadUrl(url, path, options) { return unwrapHost(await global.__twilight_host_service_call("fs", "downloadUrl", JSON.stringify([String(url ?? ""), String(path ?? ""), (options && typeof options.maxBytes === "number") ? options.maxBytes : null]))); },
         },
         host: {
