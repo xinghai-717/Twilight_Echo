@@ -123,6 +123,15 @@ impl SandboxedPluginInstance {
                 }
             },
             allow_loopback_http: cfg.allow_loopback_http,
+            insecure_http_hosts: Arc::new(
+                cfg.manifest
+                    .insecure_http_hosts
+                    .iter()
+                    .map(|h| h.trim().to_ascii_lowercase())
+                    .filter(|h| !h.is_empty() && h.len() <= 253)
+                    .take(8)
+                    .collect(),
+            ),
             next_id: Arc::new(AtomicU64::new(1)),
             timer_tasks: Arc::new(Mutex::new(Default::default())),
             fetch_bodies: Default::default(),

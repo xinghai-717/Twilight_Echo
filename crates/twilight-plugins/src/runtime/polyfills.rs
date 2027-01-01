@@ -165,6 +165,8 @@ pub struct SandboxHostShared {
     pub permissions: Arc<HashSet<TwilightPluginPermission>>,
     pub http: ProxyAwareHttpClient,
     pub allow_loopback_http: bool,
+    /// Hosts the plugin declared as plain-HTTP sources; used only by host stream services.
+    pub insecure_http_hosts: Arc<Vec<String>>,
     pub next_id: Arc<AtomicU64>,
     pub timer_tasks: Arc<Mutex<HashMap<u64, JoinHandle<()>>>>,
     pub fetch_bodies: super::fetch_body::BodyPool,

@@ -545,6 +545,27 @@ pub fn validate_plugin_manifest(raw: &Value) -> Result<TwilightPluginManifest> {
         signature: obj.get("signature").cloned(),
         android_runtime,
         runtime_files,
+        // Plain-HTTP hosts for the host stream service. Bounded, lowercase, host-only: a manifest
+        // cannot smuggle a scheme, path or wildcard into the network policy here.
+        insecure_http_hosts: obj
+            .get("insecureHttpHosts")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|h| h.trim().to_ascii_lowercase())
+                    .filter(|h| {
+                        !h.is_empty()
+                            && h.len() <= 253
+                            && h
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+                    })
+                    .take(8)
+                    .collect()
+            })
+            .unwrap_or_default(),
     })
 }
 

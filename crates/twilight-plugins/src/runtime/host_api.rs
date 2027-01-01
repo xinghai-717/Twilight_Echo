@@ -1417,6 +1417,81 @@ async fn dispatch_host_service(
                 .map_err(|e| format!("rename {} failed: {e}", from.display()))?;
             Ok(Value::Bool(true))
         }
+        // Streams a remote media file to disk with the host client, so the plugin never has to
+        // buffer it in JS. Plain HTTP stays blocked except for hosts the plugin declared in its
+        // manifest (`insecureHttpHosts`), and the JS `fetch` sandbox keeps the HTTPS-only rule.
+        ("fs", "downloadUrl") => {
+            use futures::StreamExt as _;
+            use tokio::io::AsyncWriteExt as _;
+            const MAX_STREAM_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+            shared.require_permission(TwilightPluginPermission::FilesystemWrite)?;
+            let url = args
+                .first()
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "download URL is required".to_string())?
+                .to_string();
+            let path = fs_path_arg(&args, 1)?;
+            let max_bytes = args
+                .get(2)
+                .and_then(Value::as_u64)
+                .map(|v| v.clamp(1, MAX_STREAM_BYTES))
+                .unwrap_or(MAX_STREAM_BYTES);
+            fs_ensure_parent(&path).await?;
+            let hosts = shared.insecure_http_hosts.clone();
+            let resp = shared
+                .http
+                .open_declared_stream(
+                    &url,
+                    crate::proxy::SafeFetchOptions {
+                        allow_loopback_http: shared.allow_loopback_http,
+                        max_bytes: usize::MAX,
+                        max_redirects: 5,
+                    },
+                    hosts.as_slice(),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut file = tokio::fs::File::create(&path)
+                .await
+                .map_err(|e| format!("create {} failed: {e}", path.display()))?;
+            let mut written: u64 = 0;
+            let mut stream = resp.bytes_stream();
+            while let Some(chunk) = stream.next().await {
+                let chunk = match chunk {
+                    Ok(chunk) => chunk,
+                    Err(e) => {
+                        drop(file);
+                        let _ = tokio::fs::remove_file(&path).await;
+                        return Err(format!("download stream failed: {e}"));
+                    }
+                };
+                written += chunk.len() as u64;
+                if written > max_bytes {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(&path).await;
+                    return Err(format!("download exceeds {max_bytes} bytes"));
+                }
+                if let Err(e) = file.write_all(&chunk).await {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(&path).await;
+                    return Err(format!("write {} failed: {e}", path.display()));
+                }
+            }
+            file.flush()
+                .await
+                .map_err(|e| format!("flush {} failed: {e}", path.display()))?;
+            drop(file);
+            if written == 0 {
+                let _ = tokio::fs::remove_file(&path).await;
+                return Err("download returned an empty body".into());
+            }
+            Ok(json!({
+                "path": path.to_string_lossy(),
+                "bytes": written,
+            }))
+        }
         _ => Err(format!("unsupported host service `{domain}.{method}`")),
     }
 }
@@ -1750,6 +1825,7 @@ const JS_HOST_API_BOOTSTRAP: &str = r#"
             async exists(path) { return unwrapHost(await global.__twilight_host_service_call("fs", "stat", JSON.stringify([String(path ?? "")]))); },
             async remove(path) { return unwrapHost(await global.__twilight_host_service_call("fs", "remove", JSON.stringify([String(path ?? "")]))); },
             async rename(from, to) { return unwrapHost(await global.__twilight_host_service_call("fs", "rename", JSON.stringify([String(from ?? ""), String(to ?? "")]))); },
+            async downloadUrl(url, path, options) { return unwrapHost(await global.__twilight_host_service_call("fs", "downloadUrl", JSON.stringify([String(url ?? ""), String(path ?? ""), (options && typeof options.maxBytes === "number") ? options.maxBytes : null]))); },
         },
         host: {
             async captureScreenshot() { return unwrapHost(await global.__twilight_host_service_call("host", "captureScreenshot", "[]")); },

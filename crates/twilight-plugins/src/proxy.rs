@@ -151,6 +151,17 @@ pub fn is_loopback_host(host: &str) -> bool {
 
 /// Validates a remote download / index URL, forbidding embedded credentials and insecure non-loopback HTTP.
 pub fn validate_remote_url(raw: &str, allow_loopback_http: bool) -> Result<Url> {
+    validate_remote_url_with_hosts(raw, allow_loopback_http, &[])
+}
+
+/// Same as [`validate_remote_url`], but `allowed_http_hosts` are plain-HTTP hosts the plugin
+/// declared in its manifest (`insecureHttpHosts`). Only host-stream services pass them; the JS
+/// sandbox `fetch` keeps the HTTPS-only rule.
+pub fn validate_remote_url_with_hosts(
+    raw: &str,
+    allow_loopback_http: bool,
+    allowed_http_hosts: &[String],
+) -> Result<Url> {
     let url = Url::parse(raw.trim())
         .map_err(|e| PluginError::InvalidInput(format!("invalid URL `{raw}`: {e}")))?;
     if !url.username().is_empty() || url.password().is_some() {
@@ -168,6 +179,9 @@ pub fn validate_remote_url(raw: &str, allow_loopback_http: bool) -> Result<Url> 
         "http" if is_loopback_host(host) => Err(PluginError::Security(format!(
             "plain HTTP is disabled for loopback host `{host}`; HTTPS is required"
         ))),
+        "http" if allowed_http_hosts.iter().any(|allowed| allowed.eq_ignore_ascii_case(host)) => {
+            Ok(url)
+        }
         "http" => Err(PluginError::Security(format!(
             "insecure HTTP is blocked for non-loopback host `{host}`"
         ))),
@@ -573,6 +587,25 @@ impl ProxyAwareHttpClient {
         Ok(resp)
     }
 
+    /// Streaming GET that additionally accepts plain HTTP for `allowed_http_hosts` only.
+    pub async fn open_declared_stream(
+        &self,
+        raw_url: &str,
+        opts: SafeFetchOptions,
+        allowed_http_hosts: &[String],
+    ) -> Result<Response> {
+        let resp = self
+            .send_with_redirects_hosts(Method::GET, raw_url, &[], None, opts, allowed_http_hosts)
+            .await?;
+        if !resp.status().is_success() {
+            return Err(PluginError::Network(format!(
+                "streaming GET failed with HTTP {}",
+                resp.status().as_u16()
+            )));
+        }
+        Ok(resp)
+    }
+
     /// Direct low-level request dispatch supporting arbitrary HTTP methods and raw headers (used by NCM gateway & JS fetch).
     pub async fn send_once(
         &self,
@@ -686,13 +719,32 @@ impl ProxyAwareHttpClient {
 
     pub async fn send_with_redirects(
         &self,
+        method: Method,
+        raw_url: &str,
+        headers: &[(String, String)],
+        body: Option<Vec<u8>>,
+        opts: SafeFetchOptions,
+    ) -> Result<Response> {
+        self.send_with_redirects_hosts(method, raw_url, headers, body, opts, &[])
+            .await
+    }
+
+    /// Redirect-safe request whose plain-HTTP allowance is limited to `allowed_http_hosts`
+    /// (hosts the plugin declared in its manifest).
+    pub async fn send_with_redirects_hosts(
+        &self,
         mut method: Method,
         raw_url: &str,
         headers: &[(String, String)],
         mut body: Option<Vec<u8>>,
         opts: SafeFetchOptions,
+        allowed_http_hosts: &[String],
     ) -> Result<Response> {
-        let mut current = validate_remote_url(raw_url, opts.allow_loopback_http)?;
+        let mut current = validate_remote_url_with_hosts(
+            raw_url,
+            opts.allow_loopback_http,
+            allowed_http_hosts,
+        )?;
 
         // QQ 0.4.7 tests each quality before selecting it. Only the status of its
         // exact, credential-free probe may cross the native audio boundary.
@@ -748,7 +800,11 @@ impl ProxyAwareHttpClient {
                         "blocked insecure HTTPS -> HTTP redirect downgrade to `{next}`"
                     )));
                 }
-                let validated_next = validate_remote_url(next.as_str(), opts.allow_loopback_http)?;
+                let validated_next = validate_remote_url_with_hosts(
+                    next.as_str(),
+                    opts.allow_loopback_http,
+                    allowed_http_hosts,
+                )?;
                 if matches!(status.as_u16(), 301..=303) {
                     method = Method::GET;
                     body = None;
@@ -1007,6 +1063,19 @@ mod tests {
     use super::{EMPTY_PROBE_TTL, ProxyAwareHttpClient, ProxyConfig, ProxySource, media_retry_direct};
     use reqwest::StatusCode;
     use std::time::Instant;
+
+    #[test]
+    fn declared_hosts_unlock_plain_http_only_for_that_host() {
+        let hosts = vec!["fs.youthandroid2.kugou.com".to_string()];
+        let url = "http://fs.youthandroid2.kugou.com/a.mp3";
+        assert!(super::validate_remote_url_with_hosts(url, false, &hosts).is_ok());
+        assert!(super::validate_remote_url_with_hosts(url, false, &[]).is_err());
+        let other = "http://fs.youthandroid2.kugou.com.evil.test/a.mp3";
+        assert!(super::validate_remote_url_with_hosts(other, false, &hosts).is_err());
+        let loopback = "http://127.0.0.1:8090/a.mp3";
+        assert!(super::validate_remote_url_with_hosts(loopback, false, &hosts).is_err());
+        assert!(super::validate_remote_url_with_hosts("https://fs.youthandroid2.kugou.com/a", false, &[]).is_ok());
+    }
 
     #[tokio::test]
     async fn empty_local_probe_is_reused_until_it_expires_or_settings_change() {

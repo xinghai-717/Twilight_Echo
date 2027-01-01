@@ -144,6 +144,10 @@ pub struct TwilightPluginManifest {
     pub android_runtime: Option<TwilightAndroidPluginRuntime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_files: Option<Vec<String>>,
+    /// Plain-HTTP hosts this plugin may hand to the host stream service (`fs.downloadUrl`).
+    /// Declared explicitly by the plugin; the JS sandbox `fetch` still requires HTTPS.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub insecure_http_hosts: Vec<String>,
 }
 
 /// A local audio format decoder registered by a sandboxed plugin.

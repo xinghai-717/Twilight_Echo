@@ -64,6 +64,7 @@ impl PortableRealm {
             permissions: Arc::new(HashSet::new()),
             http,
             allow_loopback_http: false,
+            insecure_http_hosts: Arc::new(Vec::new()),
             next_id: Arc::new(AtomicU64::new(1)),
             timer_tasks: Default::default(),
             fetch_bodies: Default::default(),

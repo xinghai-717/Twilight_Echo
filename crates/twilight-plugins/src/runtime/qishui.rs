@@ -209,6 +209,7 @@ impl QishuiJsSession {
             permissions: Arc::new(perms),
             http,
             allow_loopback_http,
+            insecure_http_hosts: Arc::new(Vec::new()),
             next_id: Arc::new(AtomicU64::new(1)),
             timer_tasks: Arc::new(Mutex::new(Default::default())),
             fetch_bodies: Default::default(),
