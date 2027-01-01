@@ -1002,15 +1002,21 @@ impl CoreDownloadsService {
                 crate::i18n::pick(locale, "已取消", "Cancelled").into(),
             ));
         }
-        let cover = if preferences.embed_metadata
-            && let Some(handle) = task
-                .track
-                .cover
-                .as_deref()
-                .filter(|s| s.starts_with("twilight-media://image/"))
-            && let Some(art) = &self.artwork
-        {
-            art.download_image(handle).await
+        let cover = if preferences.embed_metadata {
+            match task.track.cover.as_deref() {
+                Some(handle) if handle.starts_with("twilight-media://image/") => {
+                    match &self.artwork {
+                        Some(art) => art.download_image(handle).await,
+                        None => None,
+                    }
+                }
+                // Provider rows usually carry a plain CDN URL instead of a granted
+                // handle; fetch it here so tag embedding is not lost for them.
+                Some(url) if url.starts_with("https://") || url.starts_with("http://") => {
+                    fetch_provider_cover(&self.http, url).await
+                }
+                _ => None,
+            }
         } else {
             None
         };
@@ -1419,3 +1425,22 @@ mod tests {
 #[cfg(test)]
 #[path="cast_download_grants_test.rs"]
 mod cast_download_grants_test;
+
+/// Cover bytes for a provider-supplied CDN URL, using the same validation as the
+/// artwork broker (origin parsing, image sniffing, size cap).
+async fn fetch_provider_cover(
+    http: &ProxyAwareHttpClient,
+    raw: &str,
+) -> Option<(Vec<u8>, String)> {
+    let mut origin = twilight_plugins::mv_media::cover::cover_origin(raw)?;
+    if origin.scheme() == "http" {
+        // Provider CDNs are plain-HTTP only; the same host over TLS serves the JPEG.
+        origin.set_scheme("https").ok()?;
+    }
+    let image = twilight_plugins::mv_media::cover::fetch_cover(http, &origin)
+        .await
+        .ok()?;
+    (image.bytes.len() <= twilight_media::tag_writer::MAX_COVER_BYTES
+        && matches!(image.mime.as_str(), "image/png" | "image/jpeg"))
+        .then_some((image.bytes, image.mime))
+}

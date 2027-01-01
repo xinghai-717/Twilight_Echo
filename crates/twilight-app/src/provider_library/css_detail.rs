@@ -252,6 +252,7 @@ impl Library {
         actions=actions
             .child(stage::button("stream-select-all",&["stage-mini-btn"],"全选","list-check",false,Some(Rc::new(cx.listener(|s,_,_,cx|s.batch_select(false,cx))))))
             .child(stage::button("stream-invert",&["stage-mini-btn"],"反选","list",false,Some(Rc::new(cx.listener(|s,_,_,cx|s.batch_select(true,cx))))))
+            .child(stage::button("stream-batch-download",&["stage-mini-btn"],if d.selection.len()>0 {"下载所选"} else {"全部下载"},"download",false,Some(Rc::new(cx.listener(|s,_,_,cx|s.batch_download(cx))))))
             .child(stage::button("stream-append",&["stage-mini-btn"],"加入队列","list",d.selection.len()==0,Some(Rc::new(cx.listener(|s,_,_,cx|s.enqueue_batch(false,cx))))))
             .child(stage::button("stream-next",&["stage-mini-btn"],"下一首播放","list",d.selection.len()==0,Some(Rc::new(cx.listener(|s,_,_,cx|s.enqueue_batch(true,cx))))))
             .child(stage::button("stream-pick",&["stage-mini-btn"],"添加到歌单","plus",d.selection.len()==0,Some(Rc::new(cx.listener(|s,_,_,cx|s.batch_pick(cx))))));

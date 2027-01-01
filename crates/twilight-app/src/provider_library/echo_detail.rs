@@ -1579,6 +1579,7 @@ impl Library {
         )];
         buttons.push(("stream-select-all","全选",0,true,Box::new(|s,_,cx|s.batch_select(false,cx))));
         buttons.push(("stream-invert","反选",0,true,Box::new(|s,_,cx|s.batch_select(true,cx))));
+        buttons.push(("stream-batch-download", if count>0 {"下载所选"} else {"全部下载"},3,true,Box::new(|s,_,cx|s.batch_download(cx))));
         buttons.push(("stream-pick","添加到歌单",0,count>0,Box::new(|s,_,cx|s.batch_pick(cx))));
         buttons.push(("stream-append","加入队列",0,count>0,Box::new(|s,_,cx|s.enqueue_batch(false,cx))));
         buttons.push(("stream-next","下一首播放",0,count>0,Box::new(|s,_,cx|s.enqueue_batch(true,cx))));
@@ -1606,9 +1607,14 @@ impl Library {
             let bg = match style {
                 1 => mix(fg.opacity(0.12), danger, hv),
                 2 => fg.opacity(0.14 * hv),
+                3 => mix(hex(0xffffff).opacity(0.86), hex(0xffffff), hv),
                 _ => fg.opacity(0.12 + 0.12 * hv),
             };
-            let tc = if style == 1 { mix(fg, hex(0xffffff), hv) } else { fg };
+            let tc = match style {
+                1 => mix(fg, hex(0xffffff), hv),
+                3 => tn.accent,
+                _ => fg,
+            };
             let (el, _) = ctl(id, enabled, w, cx);
             let mut el = el
                 .role(Role::Button)

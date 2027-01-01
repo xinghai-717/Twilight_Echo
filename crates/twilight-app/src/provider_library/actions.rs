@@ -594,6 +594,52 @@ impl Library {
         })
         .detach();
     }
+    /// 批量管理工具条上的「下载所选 / 全部下载」：没选中时把整个列表入队。
+    pub(super) fn batch_download(&mut self, cx: &mut Context<Self>) {
+        let Some(scope) = self
+            .detail
+            .as_ref()
+            .and_then(|d| d.scope.as_ref())
+            .map(|lease| lease.scope.clone())
+        else {
+            self.notice("列表还没准备好，稍后再试".into(), true, cx);
+            return;
+        };
+        if !self.active_supports("createDownload") {
+            self.notice("当前音源不支持下载".into(), true, cx);
+            return;
+        }
+        let selection = match self.batch_selection() {
+            Some((_, sel)) if !sel.ranges.is_empty() => sel,
+            _ => {
+                let plan = self.detail.as_ref().map(|d| {
+                    (
+                        d.total,
+                        d.row(0).and_then(|t| t["id"].as_str()).map(str::to_owned),
+                        d.order.clone(),
+                    )
+                });
+                match plan {
+                    Some((total, Some(track_id), order)) if total > 0 => BrowseSelection {
+                        row: 0,
+                        track_id,
+                        order,
+                        ranges: vec![0..total],
+                    },
+                    _ => {
+                        self.notice("列表还没加载完，稍后再试".into(), true, cx);
+                        return;
+                    }
+                }
+            }
+        };
+        self.start_browse_download(
+            scope,
+            selection,
+            twilight_core::hub::provider_downloads::ProviderDownloadQuality::Lossless,
+            cx,
+        );
+    }
     fn start_browse_download(
         &mut self,
         scope: ProviderBrowse,
@@ -648,8 +694,12 @@ impl Library {
                     let path = dl.reveal_path(&task_id).map_err(|e| e.to_string())?;
                     #[cfg(target_os = "windows")]
                     {
+                        // `explorer.exe /select,<path>` needs the path quoted as one token;
+                        // std's arg() would escape the quotes into backslashes and explorer
+                        // then silently opens Documents instead of the file.
+                        use std::os::windows::process::CommandExt as _;
                         std::process::Command::new("explorer.exe")
-                            .arg(format!("/select,{}", path.display()))
+                            .raw_arg(format!("/select,\"{}\"", path.display()))
                             .spawn()
                             .map_err(|e| format!("打开文件管理器失败：{e}"))?;
                     }
