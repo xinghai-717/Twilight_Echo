@@ -1,0 +1,111 @@
+name: Windows Build (cached)
+
+on:
+  workflow_dispatch:
+    inputs:
+      runtime_tag:
+        description: '官方便携包 tag（提供可解码的 audio engine）'
+        required: false
+        default: 'v1.0.1+nova.official'
+  push:
+    branches: [master, main]
+    paths:
+      - 'crates/**'
+      - 'packages/**'
+      - 'resources/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/windows-build.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # 官方发行包：它的 twilight-audio-engine.dll 静态链入 FFmpeg。
+  # 本仓库 CI 机器没有 FFmpeg 开发库，自行 cmake 出来的 DLL 会报
+  # TAE_RESULT_BACKEND_UNAVAILABLE（当前构建未启用音频解码支持），
+  # 所以引擎与 FFmpeg 相关运行时一律取自官方包，只替换我们自己编的 exe。
+  RUNTIME_TAG: ${{ github.event.inputs.runtime_tag || 'v1.0.1+nova.official' }}
+  RUNTIME_ZIP: TwilightEcho-GPUI-1.0.1-x64-portable.zip
+
+jobs:
+  build:
+    name: Windows x64 desktop binaries
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: '0'
+      # 音频宿主由官方包提供（与本仓库同一 tae 源码），跳过嵌套的二次编译。
+      TAE_SKIP_HOST_BUILD: '1'
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Restore Rust toolchain and cargo caches
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: twilight-windows-desktop
+          cache-all-crates: true
+          cache-on-failure: true
+          workspaces: |
+            . -> target
+
+      - name: Build Rust binaries
+        run: >-
+          cargo build --locked --release
+          -p twilight-app --bin twilight-echo-gpui
+          -p twilight-plugins --bin twilight-plugin-host
+          -p twilight-server --bin twilight-server
+
+      - name: Fetch official portable runtime
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'runtime.zip'
+          $tag = [uri]::EscapeDataString($env:RUNTIME_TAG)
+          $url = "https://github.com/Px-asen/Twilight_Echo/releases/download/$tag/$($env:RUNTIME_ZIP)"
+          Write-Host "downloading $url"
+          Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
+          $stage = 'dist/portable'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Expand-Archive -Path $zip -DestinationPath $stage -Force
+          $root = Join-Path $stage 'TwilightEcho-GPUI'
+          if (-not (Test-Path (Join-Path $root 'twilight-audio-engine.dll'))) {
+            throw 'official runtime is missing twilight-audio-engine.dll'
+          }
+
+      - name: Overlay freshly built binaries
+        shell: pwsh
+        run: |
+          $root = 'dist/portable/TwilightEcho-GPUI'
+          foreach ($f in @(
+            'target/release/twilight-echo-gpui.exe',
+            'target/release/twilight-plugin-host.exe',
+            'target/release/twilight-server.exe'
+          )) {
+            if (-not (Test-Path $f)) { throw "missing build output: $f" }
+            Copy-Item $f $root -Force
+          }
+          Get-ChildItem $root -Filter '*.exe' | ForEach-Object {
+            '{0,-34} {1,10:N0} bytes' -f $_.Name, $_.Length
+          }
+
+      - name: Package portable build
+        shell: pwsh
+        run: |
+          $out = 'dist/TwilightEcho-GPUI-1.0.1-x64-portable-custom.zip'
+          Compress-Archive -Path 'dist/portable/TwilightEcho-GPUI' -DestinationPath $out -Force
+          '{0} {1:N0} bytes' -f $out, (Get-Item $out).Length
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: twilight-echo-win-portable-${{ github.sha }}
+          path: dist/TwilightEcho-GPUI-1.0.1-x64-portable-custom.zip
+          if-no-files-found: error
+          retention-days: 14

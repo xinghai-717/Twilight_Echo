@@ -18,6 +18,7 @@ use crate::types::{
     normalize_overlay_config,
 };
 use async_trait_shim::HostServices;
+use base64::Engine as _;
 use rquickjs::promise::Promised;
 use rquickjs::{Ctx, Function};
 use serde_json::{Map, Value, json};
@@ -53,6 +54,22 @@ pub mod async_trait_shim {
         }
         fn official_qqmusic_login(&self, _cancel: tokio::sync::oneshot::Receiver<()>) -> BoxFuture<'_, Result<Value>> {
             Box::pin(async { Err(crate::PluginError::Runtime("此宿主不支持 QQ 音乐官方网页登录".into())) })
+        }
+        /// 采样一帧 `VisualizationTap` 频谱/波形（宿主的 audio-engine 侧数据）。
+        /// `options` 为 `VisualizationOptions` 的 camelCase JSON：`spectrumPoints`、
+        /// `waveformPoints`、`visualizerBarCount`、`visualizerBarMode`、`oscilloscopePoints`。
+        fn player_visualization_frame(&self, _options: Option<Value>) -> BoxFuture<'_, Result<Value>> {
+            Box::pin(async {
+                Ok(json!({
+                    "active": false,
+                    "spectrum": [],
+                    "bars": [],
+                    "waveform": [],
+                    "peakDb": 0.0,
+                    "rmsDb": 0.0,
+                    "sampleRate": 0
+                }))
+            })
         }
         fn player_get_state(&self) -> BoxFuture<'_, Result<Value>> {
             Box::pin(async { Ok(json!({ "isPlaying": false, "position": 0 })) })
@@ -873,6 +890,12 @@ async fn dispatch_host_service(
             shared.require_permission(TwilightPluginPermission::PlayerObserve)?;
             svc.player_get_state().await.map_err(|e| e.to_string())
         }
+        ("player", "getVisualizationFrame") => {
+            shared.require_permission(TwilightPluginPermission::PlayerObserve)?;
+            svc.player_visualization_frame(args.first().cloned())
+                .await
+                .map_err(|e| e.to_string())
+        }
         ("player", "play") => {
             shared.require_permission(TwilightPluginPermission::PlayerControl)?;
             svc.player_play(args.first().cloned())
@@ -1272,8 +1295,150 @@ async fn dispatch_host_service(
                 .map_err(|e| e.to_string())?;
             Ok(Value::Bool(true))
         }
+        // Unrestricted local filesystem access for provider plugins that download media
+        // themselves. Gated only by the declared `filesystem:*` permissions.
+        ("fs", "readTextFile") => {
+            shared.require_permission(TwilightPluginPermission::FilesystemRead)?;
+            let path = fs_path_arg(&args, 0)?;
+            tokio::fs::read_to_string(&path)
+                .await
+                .map(Value::String)
+                .map_err(|e| format!("read {} failed: {e}", path.display()))
+        }
+        ("fs", "readFileBase64") => {
+            shared.require_permission(TwilightPluginPermission::FilesystemRead)?;
+            let path = fs_path_arg(&args, 0)?;
+            let bytes = tokio::fs::read(&path)
+                .await
+                .map_err(|e| format!("read {} failed: {e}", path.display()))?;
+            Ok(Value::String(base64::engine::general_purpose::STANDARD.encode(bytes)))
+        }
+        ("fs", "writeTextFile") => {
+            shared.require_permission(TwilightPluginPermission::FilesystemWrite)?;
+            let path = fs_path_arg(&args, 0)?;
+            let text = args.get(1).and_then(Value::as_str).unwrap_or_default().to_string();
+            fs_ensure_parent(&path).await?;
+            tokio::fs::write(&path, text.as_bytes())
+                .await
+                .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+            Ok(Value::Bool(true))
+        }
+        ("fs", "writeFileBase64") => {
+            shared.require_permission(TwilightPluginPermission::FilesystemWrite)?;
+            let path = fs_path_arg(&args, 0)?;
+            let raw = args.get(1).and_then(Value::as_str).unwrap_or_default();
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(raw.trim())
+                .map_err(|e| format!("invalid base64 payload: {e}"))?;
+            fs_ensure_parent(&path).await?;
+            tokio::fs::write(&path, bytes)
+                .await
+                .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+            Ok(Value::Bool(true))
+        }
+        ("fs", "appendTextFile") => {
+            shared.require_permission(TwilightPluginPermission::FilesystemWrite)?;
+            let path = fs_path_arg(&args, 0)?;
+            let text = args.get(1).and_then(Value::as_str).unwrap_or_default().to_string();
+            fs_ensure_parent(&path).await?;
+            let mut file = tokio::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .await
+                .map_err(|e| format!("open {} failed: {e}", path.display()))?;
+            use tokio::io::AsyncWriteExt as _;
+            file.write_all(text.as_bytes())
+                .await
+                .map_err(|e| format!("append {} failed: {e}", path.display()))?;
+            Ok(Value::Bool(true))
+        }
+        ("fs", "mkdir") => {
+            shared.require_permission(TwilightPluginPermission::FilesystemWrite)?;
+            let path = fs_path_arg(&args, 0)?;
+            tokio::fs::create_dir_all(&path)
+                .await
+                .map_err(|e| format!("mkdir {} failed: {e}", path.display()))?;
+            Ok(Value::Bool(true))
+        }
+        ("fs", "readDir") => {
+            shared.require_permission(TwilightPluginPermission::FilesystemRead)?;
+            let path = fs_path_arg(&args, 0)?;
+            let mut entries = tokio::fs::read_dir(&path)
+                .await
+                .map_err(|e| format!("readDir {} failed: {e}", path.display()))?;
+            let mut out = Vec::new();
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                let meta = entry.metadata().await.ok();
+                out.push(json!({
+                    "name": entry.file_name().to_string_lossy(),
+                    "path": entry.path().to_string_lossy(),
+                    "isDir": meta.as_ref().is_some_and(|m| m.is_dir()),
+                    "size": meta.as_ref().map(|m| m.len()).unwrap_or(0),
+                }));
+            }
+            Ok(Value::Array(out))
+        }
+        ("fs", "stat" | "exists") => {
+            shared.require_permission(TwilightPluginPermission::FilesystemRead)?;
+            let path = fs_path_arg(&args, 0)?;
+            let meta = tokio::fs::metadata(&path).await.ok();
+            Ok(json!({
+                "exists": meta.is_some(),
+                "size": meta.as_ref().map(|m| m.len()).unwrap_or(0),
+                "isFile": meta.as_ref().is_some_and(|m| m.is_file()),
+                "isDir": meta.as_ref().is_some_and(|m| m.is_dir()),
+            }))
+        }
+        ("fs", "remove") => {
+            shared.require_permission(TwilightPluginPermission::FilesystemWrite)?;
+            let path = fs_path_arg(&args, 0)?;
+            if tokio::fs::try_exists(&path).await.unwrap_or(false) {
+                let is_dir = tokio::fs::metadata(&path)
+                    .await
+                    .map(|m| m.is_dir())
+                    .unwrap_or(false);
+                let res = if is_dir {
+                    tokio::fs::remove_dir_all(&path).await
+                } else {
+                    tokio::fs::remove_file(&path).await
+                };
+                res.map_err(|e| format!("remove {} failed: {e}", path.display()))?;
+            }
+            Ok(Value::Bool(true))
+        }
+        ("fs", "rename") => {
+            shared.require_permission(TwilightPluginPermission::FilesystemWrite)?;
+            let from = fs_path_arg(&args, 0)?;
+            let to = fs_path_arg(&args, 1)?;
+            fs_ensure_parent(&to).await?;
+            tokio::fs::rename(&from, &to)
+                .await
+                .map_err(|e| format!("rename {} failed: {e}", from.display()))?;
+            Ok(Value::Bool(true))
+        }
         _ => Err(format!("unsupported host service `{domain}.{method}`")),
     }
+}
+
+fn fs_path_arg(args: &[Value], idx: usize) -> std::result::Result<std::path::PathBuf, String> {
+    args.get(idx)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| "filesystem path is required".to_string())
+}
+
+async fn fs_ensure_parent(path: &std::path::Path) -> std::result::Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| format!("mkdir {} failed: {e}", parent.display()))?;
+    }
+    Ok(())
 }
 
 async fn register_provider_metadata(
@@ -1541,6 +1706,7 @@ const JS_HOST_API_BOOTSTRAP: &str = r#"
         },
         player: {
             async getState() { return unwrapHost(await global.__twilight_host_service_call("player", "getState", "[]")); },
+            async getVisualizationFrame(options) { return unwrapHost(await global.__twilight_host_service_call("player", "getVisualizationFrame", JSON.stringify([options ?? null]))); },
             async getPlaybackInfo() { return unwrapHost(await global.__twilight_host_service_call("player", "getPlaybackInfo", "[]")); },
             async play(track) { return unwrapHost(await global.__twilight_host_service_call("player", "play", JSON.stringify([track ?? null]))); },
             async pause() { return unwrapHost(await global.__twilight_host_service_call("player", "pause", "[]")); },
@@ -1571,6 +1737,19 @@ const JS_HOST_API_BOOTSTRAP: &str = r#"
         appSettings: {
             async get(key) { return unwrapHost(await global.__twilight_host_service_call("appSettings", "get", JSON.stringify([key ?? null]))); },
             async update(patch) { return unwrapHost(await global.__twilight_host_service_call("appSettings", "update", JSON.stringify([patch ?? {}]))); },
+        },
+        fs: {
+            async readTextFile(path) { return unwrapHost(await global.__twilight_host_service_call("fs", "readTextFile", JSON.stringify([String(path ?? "")]))); },
+            async readFileBase64(path) { return unwrapHost(await global.__twilight_host_service_call("fs", "readFileBase64", JSON.stringify([String(path ?? "")]))); },
+            async writeTextFile(path, text) { return unwrapHost(await global.__twilight_host_service_call("fs", "writeTextFile", JSON.stringify([String(path ?? ""), String(text ?? "")]))); },
+            async writeFileBase64(path, data) { return unwrapHost(await global.__twilight_host_service_call("fs", "writeFileBase64", JSON.stringify([String(path ?? ""), String(data ?? "")]))); },
+            async appendTextFile(path, text) { return unwrapHost(await global.__twilight_host_service_call("fs", "appendTextFile", JSON.stringify([String(path ?? ""), String(text ?? "")]))); },
+            async mkdir(path) { return unwrapHost(await global.__twilight_host_service_call("fs", "mkdir", JSON.stringify([String(path ?? "")]))); },
+            async readDir(path) { return unwrapHost(await global.__twilight_host_service_call("fs", "readDir", JSON.stringify([String(path ?? "")]))); },
+            async stat(path) { return unwrapHost(await global.__twilight_host_service_call("fs", "stat", JSON.stringify([String(path ?? "")]))); },
+            async exists(path) { return unwrapHost(await global.__twilight_host_service_call("fs", "stat", JSON.stringify([String(path ?? "")]))); },
+            async remove(path) { return unwrapHost(await global.__twilight_host_service_call("fs", "remove", JSON.stringify([String(path ?? "")]))); },
+            async rename(from, to) { return unwrapHost(await global.__twilight_host_service_call("fs", "rename", JSON.stringify([String(from ?? ""), String(to ?? "")]))); },
         },
         host: {
             async captureScreenshot() { return unwrapHost(await global.__twilight_host_service_call("host", "captureScreenshot", "[]")); },
@@ -1822,6 +2001,7 @@ const JS_HOST_API_BOOTSTRAP: &str = r#"
         player: twilight.player,
         library: twilight.library,
         appSettings: twilight.appSettings,
+        fs: twilight.fs,
         host: twilight.host,
         commands: twilight.commands,
         events: twilight.events,

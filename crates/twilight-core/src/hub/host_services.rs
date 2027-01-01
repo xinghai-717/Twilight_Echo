@@ -4,6 +4,8 @@ struct TwilightRuntimeHostServices {
     official_sign_in: Option<OfficialSignIn>,
     app: Arc<AppCore>,
     experience_host: Arc<DeclarativeExperienceHost>,
+    /// 插件侧 `player.getVisualizationFrame` 持有的按需频谱租约（无租约时引擎不跑 FFT）。
+    vis_lease: std::sync::Mutex<Option<tae::analysis::VisualizationLease>>,
 }
 
 pub(super) fn create(
@@ -15,6 +17,7 @@ pub(super) fn create(
         app,
         official_sign_in,
         experience_host,
+        vis_lease: std::sync::Mutex::new(None),
     })
 }
 
@@ -43,6 +46,33 @@ impl HostServices for TwilightRuntimeHostServices {
     }
     fn player_get_state(&self) -> PluginBoxFuture<'_, twilight_plugins::Result<Value>> {
         Box::pin(async { Ok(build_player_state_json(&self.app.playback().snapshot())) })
+    }
+
+    fn player_visualization_frame(
+        &self,
+        options: Option<Value>,
+    ) -> PluginBoxFuture<'_, twilight_plugins::Result<Value>> {
+        Box::pin(async move {
+            let playback = self.app.playback();
+            let opts: tae::types::VisualizationOptions = options
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            let mut lease = self.vis_lease.lock().unwrap_or_else(|e| e.into_inner());
+            if lease.is_none() {
+                *lease = playback.acquire_visualization_lease().ok();
+            }
+            match playback.sample_visualization(&opts) {
+                Ok(data) => Ok(serde_json::to_value(&data)
+                    .unwrap_or_else(|_| Value::Null)),
+                Err(error) => {
+                    // 租约失效（引擎重启/设备切换）时不缓存，下一次重新申请。
+                    *lease = None;
+                    Err(PluginError::Runtime(format!(
+                        "可视化采样失败：{error}"
+                    )))
+                }
+            }
+        })
     }
 
     fn player_play(

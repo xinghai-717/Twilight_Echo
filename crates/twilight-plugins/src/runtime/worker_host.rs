@@ -483,6 +483,13 @@ impl HostServices for IpcHostServices {
         Box::pin(async move { self.call("player_get_state", json!({})).await })
     }
 
+    fn player_visualization_frame(&self, options: Option<Value>) -> BoxFuture<'_, Result<Value>> {
+        Box::pin(async move {
+            self.call("player_visualization_frame", json!({ "options": options }))
+                .await
+        })
+    }
+
     fn player_play(&self, track: Option<Value>) -> BoxFuture<'_, Result<Value>> {
         Box::pin(async move { self.call("player_play", json!({ "track": track })).await })
     }
@@ -2659,6 +2666,10 @@ async fn dispatch_ipc_host_service(
         "player_get_state" => {
             state.require_permission_err(TwilightPluginPermission::PlayerObserve)?;
             svc.player_get_state().await
+        }
+        "player_visualization_frame" => {
+            let options = args.get("options").cloned().filter(|v| !v.is_null());
+            svc.player_visualization_frame(options).await
         }
         "player_play" => {
             state.require_permission_err(TwilightPluginPermission::PlayerControl)?;

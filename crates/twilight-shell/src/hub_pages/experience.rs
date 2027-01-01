@@ -824,6 +824,69 @@ fn render_experience_node(
                     .into_any_element()
             }
         }
+        ExperienceUiWidget::Visualizer {
+            mode,
+            bars,
+            waveform,
+            height,
+            gap,
+            colors,
+            min_bar_height,
+            ..
+        } => {
+            let h = f32::from(height.unwrap_or(120)).clamp(24.0, 480.0);
+            let g = f32::from(gap.unwrap_or(2)).clamp(0.0, 12.0);
+            let is_wave = mode
+                .as_deref()
+                .map(|m| m.eq_ignore_ascii_case("wave"))
+                .unwrap_or(false);
+            let first = colors.first().and_then(|c| parse_hex_color(c));
+            let second = colors.get(1).and_then(|c| parse_hex_color(c));
+            let c1 = first.unwrap_or(pal.primary);
+            let c2 = second.unwrap_or(c1);
+            let values: Vec<f64> = if !bars.is_empty() {
+                bars.clone()
+            } else {
+                waveform.clone()
+            };
+            if values.is_empty() {
+                div()
+                    .h(px(h))
+                    .w_full()
+                    .rounded(pal.radius_md)
+                    .bg(pal.subtle_bg)
+                    .into_any_element()
+            } else {
+                let n = values.len();
+                let min_h = min_bar_height.unwrap_or(0.02).clamp(0.0, 1.0) as f32 * h;
+                let mut row = div()
+                    .flex()
+                    .flex_row()
+                    .items_end()
+                    .h(px(h))
+                    .w_full()
+                    .gap(px(g));
+                row = row.children(values.iter().enumerate().map(|(i, v)| {
+                    let frac = if is_wave {
+                        (v.abs() as f32).clamp(0.0, 1.0)
+                    } else {
+                        (*v as f32).clamp(0.0, 1.0)
+                    };
+                    let color = if second.is_some() && n > 1 && i * 2 >= n {
+                        c2
+                    } else {
+                        c1
+                    };
+                    div()
+                        .flex_1()
+                        .min_w(px(1.0))
+                        .h(px((frac * h).max(min_h)))
+                        .rounded(px(1.0))
+                        .bg(color)
+                }));
+                row.into_any_element()
+            }
+        }
         ExperienceUiWidget::ShaderSlot {
             effect_id,
             width,
@@ -850,4 +913,13 @@ fn render_experience_node(
             }
         }
     }
+}
+
+fn parse_hex_color(raw: &str) -> Option<gpui::Hsla> {
+    let hex = raw.trim().trim_start_matches('#');
+    if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let value = u32::from_str_radix(hex, 16).ok()?;
+    Some(gpui::rgb(value).into())
 }

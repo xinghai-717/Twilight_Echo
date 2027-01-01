@@ -316,6 +316,27 @@ pub enum ExperienceUiWidget {
         #[serde(default)]
         vertical: bool,
     },
+    /// 宿主直接绘制的频谱/波形条（插件只需提供 0..=1 的采样值与样式）。
+    Visualizer {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        /// `bars`（默认）或 `wave`。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        bars: Vec<f64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        waveform: Vec<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        height: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gap: Option<u16>,
+        /// `#RRGGBB`，一个为纯色、两个做左右渐变。
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        colors: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_bar_height: Option<f64>,
+    },
     ShaderSlot {
         #[serde(default)]
         id: Option<String>,
