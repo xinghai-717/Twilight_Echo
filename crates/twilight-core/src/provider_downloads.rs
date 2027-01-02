@@ -1003,36 +1003,44 @@ impl CoreDownloadsService {
             ));
         }
         let cover = if preferences.embed_metadata {
-            let mut got = match task.track.cover.as_deref() {
+            let mut got: Option<(Vec<u8>, String)> = None;
+            let mut reason: Option<String> = None;
+            match task.track.cover.as_deref() {
                 Some(handle) if handle.starts_with("twilight-media://image/") => {
-                    match &self.artwork {
+                    got = match &self.artwork {
                         Some(art) => art.download_image(handle).await,
                         None => None,
+                    };
+                    if got.is_none() {
+                        reason = Some("宿主封面句柄不可用".into());
                     }
                 }
                 // Provider rows usually carry a plain CDN URL instead of a granted
                 // handle; fetch it here so tag embedding is not lost for them.
                 Some(url) if url.starts_with("https://") || url.starts_with("http://") => {
-                    fetch_provider_cover(&self.http, url).await
+                    match fetch_provider_cover(&self.http, url).await {
+                        Ok(bytes) => got = Some(bytes),
+                        Err(why) => reason = Some(why),
+                    }
                 }
-                _ => None,
-            };
+                _ => {}
+            }
             if got.is_none() {
                 // The row had no usable cover; let the provider answer once more
                 // through its optional `getTrackCover` method before giving up.
                 got = self
                     .cover_via_provider(plugin_id, &provider_id, &task.raw_track)
                     .await;
-                if got.is_none() {
-                    warnings.push(
-                        crate::i18n::pick(
-                            locale,
-                            "未取到封面：音源没有返回可用的封面地址",
-                            "No cover art: the provider returned no usable cover URL",
-                        )
-                        .into(),
-                    );
+                if got.is_none() && reason.is_none() {
+                    reason = Some("音源没有返回可用的封面地址".into());
                 }
+            }
+            if got.is_none() {
+                let text = reason.unwrap_or_else(|| "音源没有返回可用的封面地址".to_string());
+                warnings.push(match locale {
+                    crate::i18n::AppLocale::ZhCn => format!("未内嵌封面：{text}"),
+                    crate::i18n::AppLocale::EnUs => format!("Cover not embedded: {text}"),
+                });
             }
             got
         } else {
@@ -1467,25 +1475,33 @@ impl CoreDownloadsService {
             .get("url")
             .and_then(Value::as_str)
             .or_else(|| reply.as_str())?;
-        fetch_provider_cover(&self.http, url).await
+        fetch_provider_cover(&self.http, url).await.ok()
     }
 }
 
 /// Cover bytes for a provider-supplied CDN URL, using the same validation as the
-/// artwork broker (origin parsing, image sniffing, size cap).
+/// artwork broker (origin parsing, image sniffing, size cap). The reason is kept
+/// so the download panel can say why a cover was skipped.
 async fn fetch_provider_cover(
     http: &ProxyAwareHttpClient,
     raw: &str,
-) -> Option<(Vec<u8>, String)> {
-    let mut origin = twilight_plugins::mv_media::cover::cover_origin(raw)?;
+) -> Result<(Vec<u8>, String), String> {
+    let mut origin = twilight_plugins::mv_media::cover::cover_origin(raw)
+        .ok_or_else(|| "封面地址不可用".to_string())?;
     if origin.scheme() == "http" {
         // Provider CDNs are plain-HTTP only; the same host over TLS serves the JPEG.
-        origin.set_scheme("https").ok()?;
+        origin
+            .set_scheme("https")
+            .map_err(|_| "封面地址无法升级到 HTTPS".to_string())?;
     }
     let image = twilight_plugins::mv_media::cover::fetch_cover(http, &origin)
         .await
-        .ok()?;
-    (image.bytes.len() <= twilight_media::tag_writer::MAX_COVER_BYTES
-        && matches!(image.mime.as_str(), "image/png" | "image/jpeg"))
-        .then_some((image.bytes, image.mime))
+        .map_err(|e| e.to_string())?;
+    if image.bytes.len() > twilight_media::tag_writer::MAX_COVER_BYTES {
+        return Err(format!("封面过大（{} 字节）", image.bytes.len()));
+    }
+    if !matches!(image.mime.as_str(), "image/png" | "image/jpeg") {
+        return Err(format!("封面格式不受支持（{}）", image.mime));
+    }
+    Ok((image.bytes, image.mime))
 }
