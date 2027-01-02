@@ -969,7 +969,7 @@ impl CoreDownloadsService {
                     plugin_id,
                     &provider_id,
                     "getLyrics",
-                    &[task.raw_track],
+                    &[task.raw_track.clone()],
                     None,
                 )
                 .await
@@ -1003,7 +1003,7 @@ impl CoreDownloadsService {
             ));
         }
         let cover = if preferences.embed_metadata {
-            match task.track.cover.as_deref() {
+            let mut got = match task.track.cover.as_deref() {
                 Some(handle) if handle.starts_with("twilight-media://image/") => {
                     match &self.artwork {
                         Some(art) => art.download_image(handle).await,
@@ -1016,7 +1016,25 @@ impl CoreDownloadsService {
                     fetch_provider_cover(&self.http, url).await
                 }
                 _ => None,
+            };
+            if got.is_none() {
+                // The row had no usable cover; let the provider answer once more
+                // through its optional `getTrackCover` method before giving up.
+                got = self
+                    .cover_via_provider(plugin_id, &provider_id, &task.raw_track)
+                    .await;
+                if got.is_none() {
+                    warnings.push(
+                        crate::i18n::pick(
+                            locale,
+                            "未取到封面：音源没有返回可用的封面地址",
+                            "No cover art: the provider returned no usable cover URL",
+                        )
+                        .into(),
+                    );
+                }
             }
+            got
         } else {
             None
         };
@@ -1425,6 +1443,33 @@ mod tests {
 #[cfg(test)]
 #[path="cast_download_grants_test.rs"]
 mod cast_download_grants_test;
+
+impl CoreDownloadsService {
+    /// Ask the provider's optional `getTrackCover` for a cover URL and fetch it.
+    async fn cover_via_provider(
+        &self,
+        plugin_id: &str,
+        provider_id: &str,
+        raw_track: &Value,
+    ) -> Option<(Vec<u8>, String)> {
+        let reply = self
+            .plugin_manager
+            .invoke_provider(
+                plugin_id,
+                provider_id,
+                "getTrackCover",
+                std::slice::from_ref(raw_track),
+                None,
+            )
+            .await
+            .ok()?;
+        let url = reply
+            .get("url")
+            .and_then(Value::as_str)
+            .or_else(|| reply.as_str())?;
+        fetch_provider_cover(&self.http, url).await
+    }
+}
 
 /// Cover bytes for a provider-supplied CDN URL, using the same validation as the
 /// artwork broker (origin parsing, image sniffing, size cap).
